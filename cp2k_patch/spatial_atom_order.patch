@@ -1,0 +1,700 @@
+From ee66650fde65a96478b180f7ba0928f6ad8c1283 Mon Sep 17 00:00:00 2001
+From: Jan Wilhelm <wilhelmjan@web.de>
+Date: Tue, 15 Dec 2026 18:28:34 +0100
+Subject: [PATCH] TOPOLOGY%SPATIAL_ATOM_ORDER: renumber atoms along a Morton
+ curve
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/CMakeSources.cmake                        |   1 +
+ src/input_cp2k_subsys.F                       |  12 +
+ src/ri_rs/ri_rs_grid_setup.F                  | 114 ++----
+ src/ri_rs/ri_rs_setup.F                       |   2 +-
+ src/ri_rs/ri_rs_types.F                       |   2 +-
+ src/topology/topology.F                       |   8 +-
+ src/topology/topology_input.F                 |   1 +
+ src/topology/topology_spatial_atom_order.F    | 334 ++++++++++++++++++
+ src/topology/topology_types.F                 |   2 +
+ tests/xTB/regtest-1/TEST_FILES.toml           |   2 +
+ .../h2o_chain_spatial_atom_order.inp          |  49 +++
+ 11 files changed, 438 insertions(+), 89 deletions(-)
+ create mode 100644 src/topology/topology_spatial_atom_order.F
+ create mode 100644 tests/xTB/regtest-1/h2o_chain_spatial_atom_order.inp
+
+diff --git a/src/CMakeSources.cmake b/src/CMakeSources.cmake
+index ee95d90cba..f7b46842b9 100644
+--- a/src/CMakeSources.cmake
++++ b/src/CMakeSources.cmake
+@@ -1538,6 +1538,7 @@ list(
+   topology/topology_multiple_unit_cell.F
+   topology/topology_pdb.F
+   topology/topology_psf.F
++  topology/topology_spatial_atom_order.F
+   topology/topology_types.F
+   topology/topology_util.F
+   topology/topology_xtl.F
+diff --git a/src/input_cp2k_subsys.F b/src/input_cp2k_subsys.F
+index 51a076283c..5ce6a26a5b 100644
+--- a/src/input_cp2k_subsys.F
++++ b/src/input_cp2k_subsys.F
+@@ -1864,6 +1864,18 @@ CONTAINS
+       CALL section_add_keyword(section, keyword)
+       CALL keyword_release(keyword)
+ 
++      CALL keyword_create(keyword, __LOCATION__, name="SPATIAL_ATOM_ORDER", &
++                          description="Renumbers the atoms along a space-filling (Morton) curve, so that "// &
++                          "atoms with nearby numbers are close in space; the atoms of a molecule stay "// &
++                          "together. Makes RI-RS calculations (GW, Hartree-Fock, RPA) of large or "// &
++                          "elongated systems faster when the atoms in the input are not numbered in "// &
++                          "spatial order. All output (coordinates, forces, restart file) uses the new "// &
++                          "numbering, which is printed at the start of the run.", &
++                          usage="SPATIAL_ATOM_ORDER", &
++                          default_l_val=.FALSE., lone_keyword_l_val=.TRUE.)
++      CALL section_add_keyword(section, keyword)
++      CALL keyword_release(keyword)
++
+       CALL cp_print_key_section_create(print_key, __LOCATION__, "DUMP_PDB", &
+                                        description="controls the dumping of the PDB at the starting geometry", &
+                                        print_level=debug_print_level, filename="dump")
+diff --git a/src/ri_rs/ri_rs_grid_setup.F b/src/ri_rs/ri_rs_grid_setup.F
+index ed2bc26138..aba198b782 100644
+--- a/src/ri_rs/ri_rs_grid_setup.F
++++ b/src/ri_rs/ri_rs_grid_setup.F
+@@ -12,13 +12,13 @@
+ ! **************************************************************************************************
+ MODULE ri_rs_grid_setup
+    USE cell_types,                      ONLY: pbc
+-   USE kinds,                           ONLY: dp,&
+-                                              int_8
+-   USE particle_types,                  ONLY: particle_type
++   USE kinds,                           ONLY: dp
++   USE physcon,                         ONLY: angstrom
+    USE ri_rs_grid_optimization,         ONLY: optimize_ri_rs_grid
+    USE ri_rs_grid_read_from_file,       ONLY: read_ri_rs_grid_from_file
+    USE ri_rs_types,                     ONLY: ri_rs_env
+-   USE util,                            ONLY: sort
++   USE topology_spatial_atom_order,     ONLY: mean_distance_of_consecutive_atoms,&
++                                              morton_order_of_positions
+ #include "../base/base_uses.f90"
+ 
+    IMPLICIT NONE
+@@ -83,14 +83,37 @@ CONTAINS
+       INTEGER                                            :: atom_grid_end, atom_grid_start, &
+                                                             first_in_input_order, handle, iatom, &
+                                                             igrid_point, ilayout, natom
++      CHARACTER(LEN=40)                                  :: distances
+       INTEGER, ALLOCATABLE                               :: atom_grid_offsets(:), atom_order(:)
+-      REAL(KIND=dp)                                      :: atom_center(3)
++      REAL(KIND=dp)                                      :: atom_center(3), distance_input, &
++                                                            distance_morton, extent
++      REAL(KIND=dp), ALLOCATABLE                         :: positions(:, :)
+ 
+       CALL timeset(routineN, handle)
+ 
+       CPASSERT(ALLOCATED(ri_rs%atomic_grids))
+       natom = ri_rs%n_atom
+-      CALL spatial_atom_order(ri_rs%particle_set, atom_order)
++      ALLOCATE (positions(3, natom))
++      DO iatom = 1, natom
++         positions(:, iatom) = ri_rs%particle_set(iatom)%r(:)
++      END DO
++      CALL morton_order_of_positions(positions, atom_order)
++
++      ! The grid follows the Morton order, but the AO basis follows the numbering of the input:
++      ! warn when the input numbering of an extended system is far from spatial order
++      distance_input = mean_distance_of_consecutive_atoms(positions, ri_rs%cell)
++      distance_morton = mean_distance_of_consecutive_atoms(positions(:, atom_order), ri_rs%cell)
++      extent = MAXVAL(MAXVAL(positions, DIM=2) - MINVAL(positions, DIM=2))
++      IF (.NOT. ri_rs%use_grid_and_ri_of_first_geometry .AND. extent > 20.0_dp/angstrom .AND. &
++          distance_input > 2.0_dp*distance_morton) THEN
++         WRITE (distances, '(F0.1,A,F0.1)') distance_input*angstrom, " Å apart, in spatial order ", &
++            distance_morton*angstrom
++         CALL cp_warn(__LOCATION__, &
++                      "The atoms are not numbered in spatial order: atoms with consecutive numbers "// &
++                      "are on average "//TRIM(distances)//" Å. The RI-RS calculation is probably "// &
++                      "much faster with &TOPOLOGY SPATIAL_ATOM_ORDER T in &SUBSYS.")
++      END IF
++      DEALLOCATE (positions)
+ 
+       ALLOCATE (ri_rs%grid_atom_boundaries(natom + 1), atom_grid_offsets(natom))
+       ri_rs%n_grid_points = 0
+@@ -158,83 +181,4 @@ CONTAINS
+ 
+    END SUBROUTINE assemble_ri_rs_grid_points
+ 
+-! **************************************************************************************************
+-!> \brief Order atoms by a three-dimensional Morton code so consecutive grid runs remain local.
+-!> \param particle_set ...
+-!> \param order ...
+-! **************************************************************************************************
+-   SUBROUTINE spatial_atom_order(particle_set, order)
+-      TYPE(particle_type), DIMENSION(:), POINTER         :: particle_set
+-      INTEGER, ALLOCATABLE, DIMENSION(:), INTENT(OUT)    :: order
+-
+-      CHARACTER(LEN=*), PARAMETER :: routineN = 'spatial_atom_order'
+-      INTEGER, PARAMETER                                 :: nbits = 21
+-
+-      INTEGER                                            :: handle, iatom, idimension, natom
+-      INTEGER(KIND=int_8)                                :: cmax, integer_coordinate(3), m1, m2, m3
+-      INTEGER(KIND=int_8), ALLOCATABLE                   :: morton_code(:)
+-      REAL(KIND=dp)                                      :: hi(3), lo(3), span(3)
+-
+-      CALL timeset(routineN, handle)
+-
+-      natom = SIZE(particle_set)
+-      ALLOCATE (order(natom), morton_code(natom))
+-      cmax = ISHFT(1_int_8, nbits) - 1_int_8
+-
+-      lo(:) = HUGE(1.0_dp)
+-      hi(:) = -HUGE(1.0_dp)
+-      DO iatom = 1, natom
+-         DO idimension = 1, 3
+-            lo(idimension) = MIN(lo(idimension), particle_set(iatom)%r(idimension))
+-            hi(idimension) = MAX(hi(idimension), particle_set(iatom)%r(idimension))
+-         END DO
+-      END DO
+-      span(:) = hi(:) - lo(:)
+-      DO idimension = 1, 3
+-         IF (span(idimension) <= 0.0_dp) span(idimension) = 1.0_dp
+-      END DO
+-
+-      DO iatom = 1, natom
+-         DO idimension = 1, 3
+-            integer_coordinate(idimension) = &
+-               INT(((particle_set(iatom)%r(idimension) - lo(idimension))/span(idimension))* &
+-                   REAL(cmax, dp), int_8)
+-            integer_coordinate(idimension) = &
+-               MIN(cmax, MAX(0_int_8, integer_coordinate(idimension)))
+-         END DO
+-         CALL morton_split3(integer_coordinate(1), m1)
+-         CALL morton_split3(integer_coordinate(2), m2)
+-         CALL morton_split3(integer_coordinate(3), m3)
+-         morton_code(iatom) = IOR(IOR(m1, ISHFT(m2, 1)), ISHFT(m3, 2))
+-      END DO
+-
+-      CALL sort(morton_code, natom, order)
+-      DEALLOCATE (morton_code)
+-
+-      CALL timestop(handle)
+-
+-   END SUBROUTINE spatial_atom_order
+-
+-! **************************************************************************************************
+-!> \brief Spread the low 21 bits of an integer over every third bit of a Morton code.
+-!> \param input_integer ...
+-!> \param spread_integer ...
+-! **************************************************************************************************
+-   SUBROUTINE morton_split3(input_integer, spread_integer)
+-      INTEGER(KIND=int_8), INTENT(IN)                    :: input_integer
+-      INTEGER(KIND=int_8), INTENT(OUT)                   :: spread_integer
+-
+-      spread_integer = IAND(input_integer, INT(z'1FFFFF', int_8))
+-      spread_integer = IAND(IOR(spread_integer, ISHFT(spread_integer, 32)), &
+-                            INT(z'1F00000000FFFF', int_8))
+-      spread_integer = IAND(IOR(spread_integer, ISHFT(spread_integer, 16)), &
+-                            INT(z'1F0000FF0000FF', int_8))
+-      spread_integer = IAND(IOR(spread_integer, ISHFT(spread_integer, 8)), &
+-                            INT(z'100F00F00F00F00F', int_8))
+-      spread_integer = IAND(IOR(spread_integer, ISHFT(spread_integer, 4)), &
+-                            INT(z'10C30C30C30C30C3', int_8))
+-      spread_integer = IAND(IOR(spread_integer, ISHFT(spread_integer, 2)), &
+-                            INT(z'1249249249249249', int_8))
+-   END SUBROUTINE morton_split3
+-
+ END MODULE ri_rs_grid_setup
+diff --git a/src/ri_rs/ri_rs_setup.F b/src/ri_rs/ri_rs_setup.F
+index d1ab454609..332aab681f 100644
+--- a/src/ri_rs/ri_rs_setup.F
++++ b/src/ri_rs/ri_rs_setup.F
+@@ -273,7 +273,7 @@ CONTAINS
+          IF (bs_env%unit_nr > 0) THEN
+             WRITE (bs_env%unit_nr, '(T2,A,T57,A,F7.1,A)') &
+                'Read Z_lP from file ', ' Execution time', m_walltime() - t1, ' s'
+-            ! The grid rows use Morton order (spatial_atom_order). A Z_lP.matrix
++            ! The grid rows use Morton order (morton_order_of_positions). A Z_lP.matrix
+             ! written with another grid ordering would be silently read into
+             ! the current row order. Delete stale Z_lP.matrix files and recompute if in doubt.
+             WRITE (bs_env%unit_nr, '(T2,A)') &
+diff --git a/src/ri_rs/ri_rs_types.F b/src/ri_rs/ri_rs_types.F
+index cb97545eb9..02d1388f1c 100644
+--- a/src/ri_rs/ri_rs_types.F
++++ b/src/ri_rs/ri_rs_types.F
+@@ -110,7 +110,7 @@ MODULE ri_rs_types
+       INTEGER, ALLOCATABLE                             :: grid_point_atom(:)
+       REAL(KIND=dp), ALLOCATABLE                       :: grid_point_offset(:, :)
+       ! Index of every grid point when the atoms are in the order of the input instead of the
+-      ! spatial order of the current geometry (spatial_atom_order)
++      ! spatial order of the current geometry (morton_order_of_positions)
+       INTEGER, ALLOCATABLE                             :: grid_point_input_order(:)
+       INTEGER, ALLOCATABLE                             :: pan_first(:), pan_last(:)
+       REAL(KIND=dp)                                    :: batch_plan_cutoff = 0.0_dp
+diff --git a/src/topology/topology.F b/src/topology/topology.F
+index b76111f841..a391ba27b8 100644
+--- a/src/topology/topology.F
++++ b/src/topology/topology.F
+@@ -84,6 +84,7 @@ MODULE topology
+                                               psf_post_process,&
+                                               read_topology_psf,&
+                                               write_topology_psf
++   USE topology_spatial_atom_order,     ONLY: renumber_atoms_in_spatial_order
+    USE topology_types,                  ONLY: deallocate_topology,&
+                                               init_topology,&
+                                               pre_read_topology,&
+@@ -455,11 +456,14 @@ CONTAINS
+       ! 6. Handle multiple unit_cell - Update conn_info
+       CALL topology_conn_multiple(topology, subsys_section)
+ 
+-      ! 7. Generate Molecules
++      ! 7. Renumber the atoms in spatial order (keyword SPATIAL_ATOM_ORDER)
++      IF (topology%spatial_atom_order) CALL renumber_atoms_in_spatial_order(topology, my_qmmm, subsys_section)
++
++      ! 8. Generate Molecules
+       CALL topology_generate_molecule(topology, my_qmmm, qmmm_env, subsys_section)
+       IF (topology%molecules_check) CALL topology_molecules_check(topology, subsys_section)
+ 
+-      ! 8. Modify for QM/MM
++      ! 9. Modify for QM/MM
+       IF (my_qmmm) THEN
+          CALL qmmm_coordinate_control(topology, qmmm_env, subsys_section)
+       END IF
+diff --git a/src/topology/topology_input.F b/src/topology/topology_input.F
+index c8686acd57..3d61410151 100644
+--- a/src/topology/topology_input.F
++++ b/src/topology/topology_input.F
+@@ -91,6 +91,7 @@ CONTAINS
+       CALL section_vals_val_get(topology_section, "EXCLUDE_EI", i_val=topology%exclude_ei)
+       CALL section_vals_val_get(topology_section, "GENERATE%BONDPARM", i_val=topology%bondparm_type)
+       CALL section_vals_val_get(topology_section, "GENERATE%BONDPARM_FACTOR", r_val=topology%bondparm_factor)
++      CALL section_vals_val_get(topology_section, "SPATIAL_ATOM_ORDER", l_val=topology%spatial_atom_order)
+       CALL timestop(handle)
+    END SUBROUTINE read_topology_section
+ 
+diff --git a/src/topology/topology_spatial_atom_order.F b/src/topology/topology_spatial_atom_order.F
+new file mode 100644
+index 0000000000..df4ff09ca7
+--- /dev/null
++++ b/src/topology/topology_spatial_atom_order.F
+@@ -0,0 +1,334 @@
++!--------------------------------------------------------------------------------------------------!
++!   CP2K: A general program to perform molecular dynamics simulations                              !
++!   Copyright 2000-2026 CP2K developers group <https://cp2k.org>                                   !
++!                                                                                                  !
++!   SPDX-License-Identifier: GPL-2.0-or-later                                                      !
++!--------------------------------------------------------------------------------------------------!
++
++! **************************************************************************************************
++!> \brief Spatial order of atoms along a Morton (Z-order) space-filling curve: atoms with nearby
++!>        numbers are close in space. Designed for general use (currently used by the keyword
++!>        TOPOLOGY%SPATIAL_ATOM_ORDER, which renumbers the atoms of the input, and by the RI-RS
++!>        grid, whose grid points are laid down atom by atom in this order).
++!> \par History
++!>      12.2026 created from the Morton order of the RI-RS grid (ri_rs_grid_setup.F)
++! **************************************************************************************************
++MODULE topology_spatial_atom_order
++   USE cell_types,                      ONLY: cell_type,&
++                                              pbc
++   USE cp_log_handling,                 ONLY: cp_logger_get_default_io_unit
++   USE input_constants,                 ONLY: do_conn_generate,&
++                                              do_conn_off
++   USE input_section_types,             ONLY: section_vals_get,&
++                                              section_vals_get_subs_vals,&
++                                              section_vals_type
++   USE kinds,                           ONLY: dp,&
++                                              int_8
++   USE physcon,                         ONLY: angstrom
++   USE topology_types,                  ONLY: atom_info_type,&
++                                              connectivity_info_type,&
++                                              topology_parameters_type
++   USE topology_util,                   ONLY: array1_list_type,&
++                                              find_molecule,&
++                                              reorder_structure
++   USE util,                            ONLY: sort
++#include "../base/base_uses.f90"
++
++   IMPLICIT NONE
++
++   PRIVATE
++
++   CHARACTER(len=*), PARAMETER, PRIVATE :: moduleN = 'topology_spatial_atom_order'
++
++   PUBLIC :: morton_order_of_positions, mean_distance_of_consecutive_atoms, &
++             renumber_atoms_in_spatial_order
++
++CONTAINS
++
++! **************************************************************************************************
++!> \brief Order of atoms along a three-dimensional Morton (Z-order) curve through the smallest
++!>        cube that contains their positions: order(i) is the atom at position i of the curve.
++!> \param positions Cartesian positions R_A of the atoms, indexed (direction, atom)
++!> \param order order(i) = atom at position i of the Morton curve
++! **************************************************************************************************
++   SUBROUTINE morton_order_of_positions(positions, order)
++      REAL(KIND=dp), DIMENSION(:, :), INTENT(IN)         :: positions
++      INTEGER, ALLOCATABLE, DIMENSION(:), INTENT(OUT)    :: order
++
++      CHARACTER(LEN=*), PARAMETER :: routineN = 'morton_order_of_positions'
++      INTEGER, PARAMETER                                 :: nbits = 21
++
++      INTEGER                                            :: handle, iatom, idimension, natom
++      INTEGER(KIND=int_8)                                :: cmax, integer_coordinate(3), m1, m2, m3
++      INTEGER(KIND=int_8), ALLOCATABLE                   :: morton_code(:)
++      REAL(KIND=dp)                                      :: lo(3), span
++
++      CALL timeset(routineN, handle)
++
++      natom = SIZE(positions, 2)
++      ALLOCATE (order(natom), morton_code(natom))
++      cmax = ISHFT(1_int_8, nbits) - 1_int_8
++
++      ! The same length for all directions: a thin direction (e.g. the width of a nanoribbon)
++      ! must not count as much as the long one
++      lo(:) = MINVAL(positions, DIM=2)
++      span = MAXVAL(MAXVAL(positions, DIM=2) - lo(:))
++      IF (span <= 0.0_dp) span = 1.0_dp
++
++      DO iatom = 1, natom
++         DO idimension = 1, 3
++            integer_coordinate(idimension) = &
++               INT(((positions(idimension, iatom) - lo(idimension))/span)* &
++                   REAL(cmax, dp), int_8)
++            integer_coordinate(idimension) = &
++               MIN(cmax, MAX(0_int_8, integer_coordinate(idimension)))
++         END DO
++         CALL morton_split3(integer_coordinate(1), m1)
++         CALL morton_split3(integer_coordinate(2), m2)
++         CALL morton_split3(integer_coordinate(3), m3)
++         morton_code(iatom) = IOR(IOR(m1, ISHFT(m2, 1)), ISHFT(m3, 2))
++      END DO
++
++      CALL sort(morton_code, natom, order)
++      DEALLOCATE (morton_code)
++
++      CALL timestop(handle)
++
++   END SUBROUTINE morton_order_of_positions
++
++! **************************************************************************************************
++!> \brief Spread the low 21 bits of an integer over every third bit of a Morton code.
++!> \param input_integer ...
++!> \param spread_integer ...
++! **************************************************************************************************
++   SUBROUTINE morton_split3(input_integer, spread_integer)
++      INTEGER(KIND=int_8), INTENT(IN)                    :: input_integer
++      INTEGER(KIND=int_8), INTENT(OUT)                   :: spread_integer
++
++      spread_integer = IAND(input_integer, INT(z'1FFFFF', int_8))
++      spread_integer = IAND(IOR(spread_integer, ISHFT(spread_integer, 32)), &
++                            INT(z'1F00000000FFFF', int_8))
++      spread_integer = IAND(IOR(spread_integer, ISHFT(spread_integer, 16)), &
++                            INT(z'1F0000FF0000FF', int_8))
++      spread_integer = IAND(IOR(spread_integer, ISHFT(spread_integer, 8)), &
++                            INT(z'100F00F00F00F00F', int_8))
++      spread_integer = IAND(IOR(spread_integer, ISHFT(spread_integer, 4)), &
++                            INT(z'10C30C30C30C30C3', int_8))
++      spread_integer = IAND(IOR(spread_integer, ISHFT(spread_integer, 2)), &
++                            INT(z'1249249249249249', int_8))
++
++   END SUBROUTINE morton_split3
++
++! **************************************************************************************************
++!> \brief Mean distance between atoms with consecutive numbers, (1/(N-1)) Σ_i |R_i+1 - R_i|,
++!>        with the nearest periodic image. Small (about a bond length) when the atoms are numbered
++!>        in spatial order, about the size of the system when they are numbered randomly.
++!> \param positions Cartesian positions R_A of the atoms, indexed (direction, atom), in the order
++!>        to be assessed
++!> \param cell simulation cell
++!> \return mean distance (bohr)
++! **************************************************************************************************
++   FUNCTION mean_distance_of_consecutive_atoms(positions, cell) RESULT(mean_distance)
++      REAL(KIND=dp), DIMENSION(:, :), INTENT(IN)         :: positions
++      TYPE(cell_type), POINTER                           :: cell
++      REAL(KIND=dp)                                      :: mean_distance
++
++      INTEGER                                            :: iatom, natom
++
++      natom = SIZE(positions, 2)
++      mean_distance = 0.0_dp
++      IF (natom < 2) RETURN
++      DO iatom = 1, natom - 1
++         mean_distance = mean_distance + &
++                         NORM2(pbc(positions(:, iatom + 1) - positions(:, iatom), cell))
++      END DO
++      mean_distance = mean_distance/REAL(natom - 1, dp)
++
++   END FUNCTION mean_distance_of_consecutive_atoms
++
++! **************************************************************************************************
++!> \brief Renumber the atoms of the input along a Morton curve (keyword
++!>        TOPOLOGY%SPATIAL_ATOM_ORDER). The atoms of a molecule stay together and keep their order;
++!>        the molecules are ordered by the position of their first atom on the Morton curve.
++!>        Called after the bonds are known and before the molecules are built.
++!> \param topology topology with coordinates and bonds; atoms renumbered on exit
++!> \param qmmm whether this is a QM/MM calculation
++!> \param subsys_section SUBSYS section of the input
++! **************************************************************************************************
++   SUBROUTINE renumber_atoms_in_spatial_order(topology, qmmm, subsys_section)
++      TYPE(topology_parameters_type), INTENT(INOUT)      :: topology
++      LOGICAL, INTENT(IN)                                :: qmmm
++      TYPE(section_vals_type), POINTER                   :: subsys_section
++
++      CHARACTER(LEN=*), PARAMETER :: routineN = 'renumber_atoms_in_spatial_order'
++
++      INTEGER                                            :: handle, iatom, imol, inew, iw, natom, &
++                                                            nbond, nmol
++      INTEGER(KIND=int_8), ALLOCATABLE                   :: molecule_then_atom(:)
++      INTEGER, ALLOCATABLE                               :: first_atom_of_molecule(:), &
++                                                            morton_rank(:), new_index(:), &
++                                                            new_order(:), order(:)
++      INTEGER, DIMENSION(:), POINTER                     :: molecule_of_atom
++      LOGICAL                                            :: refers_to_atom_numbers
++      REAL(KIND=dp)                                      :: distance_after, distance_before
++      TYPE(array1_list_type), ALLOCATABLE, DIMENSION(:)  :: atom_bond_list
++      TYPE(atom_info_type), POINTER                      :: atom_info
++      TYPE(connectivity_info_type), POINTER              :: conn_info
++
++      CALL timeset(routineN, handle)
++
++      atom_info => topology%atom_info
++      conn_info => topology%conn_info
++      natom = topology%natoms
++      CPASSERT(.NOT. ASSOCIATED(atom_info%map_mol_num))
++
++      SELECT CASE (topology%conn_type)
++      CASE (do_conn_generate, do_conn_off)
++         ! molecules from the generated bonds, or every atom a molecule of its own
++      CASE DEFAULT
++         CPABORT("SPATIAL_ATOM_ORDER needs CONN_FILE_FORMAT GENERATE or OFF.")
++      END SELECT
++      refers_to_atom_numbers = qmmm .OR. topology%const_atom .OR. topology%const_colv .OR. &
++                               topology%const_33 .OR. topology%const_46 .OR. topology%const_vsite
++      refers_to_atom_numbers = refers_to_atom_numbers .OR. &
++                               section_explicit(subsys_section, "COLVAR") .OR. &
++                               section_explicit(subsys_section, "VELOCITY") .OR. &
++                               section_explicit(subsys_section, "SHELL_COORD") .OR. &
++                               section_explicit(subsys_section, "CORE_COORD") .OR. &
++                               section_explicit(subsys_section, "TOPOLOGY%FRAGMENTS")
++      IF (refers_to_atom_numbers) THEN
++         CALL cp_abort(__LOCATION__, &
++                       "SPATIAL_ATOM_ORDER renumbers the atoms and cannot be combined with input "// &
++                       "sections that refer to atom numbers (QM/MM, constraints, fixed atoms, "// &
++                       "COLVAR, VELOCITY, SHELL_COORD, CORE_COORD, FRAGMENTS).")
++      END IF
++
++      ! 1. Molecules from the bonds; without bonds every atom is a molecule of its own
++      ALLOCATE (atom_bond_list(natom))
++      DO iatom = 1, natom
++         ALLOCATE (atom_bond_list(iatom)%array1(0))
++      END DO
++      nbond = 0
++      IF (ASSOCIATED(conn_info%bond_a)) nbond = SIZE(conn_info%bond_a)
++      IF (nbond > 0) CALL reorder_structure(atom_bond_list, conn_info%bond_a, conn_info%bond_b, nbond)
++      ALLOCATE (molecule_of_atom(natom))
++      molecule_of_atom(:) = -1
++      CALL find_molecule(atom_bond_list, molecule_of_atom, atom_info%id_molname)
++      DO iatom = 1, natom
++         DEALLOCATE (atom_bond_list(iatom)%array1)
++      END DO
++      DEALLOCATE (atom_bond_list)
++      nmol = MAXVAL(molecule_of_atom)
++      ALLOCATE (first_atom_of_molecule(nmol))
++      first_atom_of_molecule(:) = 0
++      DO iatom = natom, 1, -1
++         first_atom_of_molecule(molecule_of_atom(iatom)) = iatom
++      END DO
++
++      ! 2. Sort key of atom A: position of the first atom of its molecule on the Morton curve,
++      !    then the number of A in the input (keeps molecules together and in their order)
++      CALL morton_order_of_positions(atom_info%r(:, 1:natom), order)
++      ALLOCATE (morton_rank(natom))
++      DO inew = 1, natom
++         morton_rank(order(inew)) = inew
++      END DO
++      ALLOCATE (molecule_then_atom(natom), new_order(natom))
++      DO iatom = 1, natom
++         imol = molecule_of_atom(iatom)
++         molecule_then_atom(iatom) = INT(morton_rank(first_atom_of_molecule(imol)), int_8)* &
++                                     INT(natom, int_8) + INT(iatom, int_8)
++      END DO
++      CALL sort(molecule_then_atom, natom, new_order)
++      ALLOCATE (new_index(natom))
++      DO inew = 1, natom
++         new_index(new_order(inew)) = inew
++      END DO
++      DEALLOCATE (molecule_of_atom, first_atom_of_molecule, morton_rank, order, molecule_then_atom)
++
++      ! 3. Renumber the atoms: atom new_order(i) of the input becomes atom i
++      distance_before = mean_distance_of_consecutive_atoms(atom_info%r(:, 1:natom), topology%cell)
++      atom_info%r(:, 1:natom) = atom_info%r(:, new_order)
++      atom_info%id_molname(1:natom) = atom_info%id_molname(new_order)
++      atom_info%id_resname(1:natom) = atom_info%id_resname(new_order)
++      atom_info%id_atmname(1:natom) = atom_info%id_atmname(new_order)
++      atom_info%id_element(1:natom) = atom_info%id_element(new_order)
++      atom_info%resid(1:natom) = atom_info%resid(new_order)
++      atom_info%atm_charge(1:natom) = atom_info%atm_charge(new_order)
++      atom_info%atm_mass(1:natom) = atom_info%atm_mass(new_order)
++      IF (ASSOCIATED(atom_info%occup)) atom_info%occup(1:natom) = atom_info%occup(new_order)
++      IF (ASSOCIATED(atom_info%beta)) atom_info%beta(1:natom) = atom_info%beta(new_order)
++      distance_after = mean_distance_of_consecutive_atoms(atom_info%r(:, 1:natom), topology%cell)
++
++      ! 4. Atom numbers in the bond, bend, Urey-Bradley, torsion, improper and 1-4 lists
++      CALL renumber_atoms_in_list(conn_info%bond_a, new_index)
++      CALL renumber_atoms_in_list(conn_info%bond_b, new_index)
++      CALL renumber_atoms_in_list(conn_info%ub_a, new_index)
++      CALL renumber_atoms_in_list(conn_info%ub_b, new_index)
++      CALL renumber_atoms_in_list(conn_info%ub_c, new_index)
++      CALL renumber_atoms_in_list(conn_info%theta_a, new_index)
++      CALL renumber_atoms_in_list(conn_info%theta_b, new_index)
++      CALL renumber_atoms_in_list(conn_info%theta_c, new_index)
++      CALL renumber_atoms_in_list(conn_info%phi_a, new_index)
++      CALL renumber_atoms_in_list(conn_info%phi_b, new_index)
++      CALL renumber_atoms_in_list(conn_info%phi_c, new_index)
++      CALL renumber_atoms_in_list(conn_info%phi_d, new_index)
++      CALL renumber_atoms_in_list(conn_info%impr_a, new_index)
++      CALL renumber_atoms_in_list(conn_info%impr_b, new_index)
++      CALL renumber_atoms_in_list(conn_info%impr_c, new_index)
++      CALL renumber_atoms_in_list(conn_info%impr_d, new_index)
++      CALL renumber_atoms_in_list(conn_info%onfo_a, new_index)
++      CALL renumber_atoms_in_list(conn_info%onfo_b, new_index)
++      CALL renumber_atoms_in_list(conn_info%c_bond_a, new_index)
++      CALL renumber_atoms_in_list(conn_info%c_bond_b, new_index)
++
++      ! 5. Output: mean distance of atoms with consecutive numbers and the new numbering
++      iw = cp_logger_get_default_io_unit()
++      IF (iw > 0) THEN
++         WRITE (iw, '(/,T2,A)') "SPATIAL_ATOM_ORDER| Atoms renumbered along a Morton curve, "// &
++            "molecules kept together"
++         WRITE (iw, '(T2,A)') "SPATIAL_ATOM_ORDER| Mean distance of atoms with consecutive numbers:"
++         WRITE (iw, '(T2,A,T71,F10.3)') "SPATIAL_ATOM_ORDER|   numbering of the input [Angstrom]", &
++            distance_before*angstrom
++         WRITE (iw, '(T2,A,T71,F10.3)') "SPATIAL_ATOM_ORDER|   new numbering [Angstrom]", &
++            distance_after*angstrom
++         WRITE (iw, '(T2,A,T63,A)') "SPATIAL_ATOM_ORDER|", "Atom  Atom in input"
++         DO inew = 1, natom
++            WRITE (iw, '(T2,A,T58,I9,T72,I9)') "SPATIAL_ATOM_ORDER|", inew, new_order(inew)
++         END DO
++      END IF
++      DEALLOCATE (new_order, new_index)
++
++      CALL timestop(handle)
++
++   END SUBROUTINE renumber_atoms_in_spatial_order
++
++! **************************************************************************************************
++!> \brief Whether a subsection of SUBSYS is given in the input.
++!> \param subsys_section SUBSYS section of the input
++!> \param subsection_name name of the subsection, e.g. VELOCITY or TOPOLOGY%FRAGMENTS
++!> \return .TRUE. if the subsection is present
++! **************************************************************************************************
++   FUNCTION section_explicit(subsys_section, subsection_name) RESULT(explicit)
++      TYPE(section_vals_type), POINTER                   :: subsys_section
++      CHARACTER(LEN=*), INTENT(IN)                       :: subsection_name
++      LOGICAL                                            :: explicit
++
++      CALL section_vals_get(section_vals_get_subs_vals(subsys_section, subsection_name), &
++                            explicit=explicit)
++
++   END FUNCTION section_explicit
++
++! **************************************************************************************************
++!> \brief Replace every atom number a in a connectivity list by new_index(a).
++!> \param atom_list atom numbers of one connectivity list (not allocated: nothing to do)
++!> \param new_index new_index(a) = new number of atom a of the input
++! **************************************************************************************************
++   SUBROUTINE renumber_atoms_in_list(atom_list, new_index)
++      INTEGER, DIMENSION(:), POINTER                     :: atom_list
++      INTEGER, DIMENSION(:), INTENT(IN)                  :: new_index
++
++      IF (ASSOCIATED(atom_list)) atom_list(:) = new_index(atom_list(:))
++
++   END SUBROUTINE renumber_atoms_in_list
++
++END MODULE topology_spatial_atom_order
+diff --git a/src/topology/topology_types.F b/src/topology/topology_types.F
+index e6d5c7c0a1..ec42460005 100644
+--- a/src/topology/topology_types.F
++++ b/src/topology/topology_types.F
+@@ -176,6 +176,7 @@ MODULE topology_types
+       LOGICAL                                   :: charge_beta = .FALSE.
+       LOGICAL                                   :: charge_extended = .FALSE.
+       LOGICAL                                   :: para_res = .FALSE.
++      LOGICAL                                   :: spatial_atom_order = .FALSE.
+    END TYPE topology_parameters_type
+ 
+ ! **************************************************************************************************
+@@ -253,6 +254,7 @@ CONTAINS
+       topology%aa_element = .FALSE.
+       topology%exclude_vdw = do_skip_13
+       topology%exclude_ei = do_skip_13
++      topology%spatial_atom_order = .FALSE.
+       !-----------------------------------------------------------------------------
+       ! 3. Initialize and Nullify things in topology%atom_info
+       !-----------------------------------------------------------------------------
+diff --git a/tests/xTB/regtest-1/TEST_FILES.toml b/tests/xTB/regtest-1/TEST_FILES.toml
+index b5f29d4344..d3e5c4b047 100644
+--- a/tests/xTB/regtest-1/TEST_FILES.toml
++++ b/tests/xTB/regtest-1/TEST_FILES.toml
+@@ -32,4 +32,6 @@
+   {matcher = "E_total", tol = 1.0E-11, ref = -5.42913971230339},
+   {matcher = "M031", tol = 1.0E-7, ref = -359.582674555}
+ ]
++# atoms given in a shuffled order and renumbered by SPATIAL_ATOM_ORDER: same energy as in spatial order
++"h2o_chain_spatial_atom_order.inp" = [{matcher = "E_total", tol = 1.0E-12, ref = -28.825215913598011}]
+ #EOF
+diff --git a/tests/xTB/regtest-1/h2o_chain_spatial_atom_order.inp b/tests/xTB/regtest-1/h2o_chain_spatial_atom_order.inp
+new file mode 100644
+index 0000000000..c62e444390
+--- /dev/null
++++ b/tests/xTB/regtest-1/h2o_chain_spatial_atom_order.inp
+@@ -0,0 +1,49 @@
++&GLOBAL
++  PRINT_LEVEL LOW
++  PROJECT h2o_chain_spatial_atom_order
++  RUN_TYPE ENERGY
++&END GLOBAL
++
++&FORCE_EVAL
++  &DFT
++    &QS
++      EPS_DEFAULT 1.0E-14
++      METHOD xTB
++      &XTB
++        DO_EWALD F
++      &END XTB
++    &END QS
++    &SCF
++      EPS_SCF 1.0E-8
++      MAX_SCF 200
++      SCF_GUESS MOPAC
++    &END SCF
++  &END DFT
++  &SUBSYS
++    &CELL
++      ABC 20.0 10.0 10.0
++      PERIODIC NONE
++    &END CELL
++    &COORD
++      H      9.7571     0.3000     0.5861
++      O      9.0000     0.3000     0.0000
++      H      8.2429     0.3000     0.5861
++      H      0.7571     0.0000     0.5861
++      O      0.0000     0.0000     0.0000
++      H     -0.7571     0.0000     0.5861
++      H     12.7571     0.0000     0.5861
++      O     12.0000     0.0000     0.0000
++      H     11.2429     0.0000     0.5861
++      H      3.7571     0.3000     0.5861
++      O      3.0000     0.3000     0.0000
++      H      2.2429     0.3000     0.5861
++      H      6.7571     0.0000     0.5861
++      O      6.0000     0.0000     0.0000
++      H      5.2429     0.0000     0.5861
++    &END COORD
++    &TOPOLOGY
++      ! the molecules are given in the order 4 1 5 2 3 along the chain
++      SPATIAL_ATOM_ORDER
++    &END TOPOLOGY
++  &END SUBSYS
++&END FORCE_EVAL
+-- 
+2.43.0
+
