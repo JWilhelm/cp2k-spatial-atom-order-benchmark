@@ -63,4 +63,4 @@ threads per node), on 1 and on 4 nodes.
 - `cp2k_patch/spatial_atom_order.patch`: the keyword as a git patch on the current CP2K master.
 
 The runs of the Si293H172 nanocluster (465 atoms) and the 1-node and 4-node runs marked with a dash
-are still running or in the queue and will be added.
+were stopped before they finished (inputs are in `runs/`).
